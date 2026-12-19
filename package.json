@@ -1,0 +1,19 @@
+{
+  "name": "sparkdash-bench",
+  "version": "0.1.0",
+  "description": "sparkDash's Decode, Prefill and Quality benchmarks, vendored as a standalone CLI for any OpenAI-compatible API",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "sparkbench": "bin/sparkbench.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "undici": "8.13.1"
+  },
+  "scripts": {
+    "selftest": "node test/selftest.mjs"
+  }
+}
