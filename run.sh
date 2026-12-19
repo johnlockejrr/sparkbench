@@ -142,8 +142,17 @@ step() {   # step <name> <sparkbench args...>
   [ "$aborted" -eq 1 ] && return
   local name=$1; shift
   echo; echo "== $name  ($(date +%H:%M:%S))"
-  "${SB[@]}" "$@" "${COMMON[@]}" --out "$OUT/$name.json" 2>&1 | tee "$OUT/$name.log"
-  local rc=${PIPESTATUS[0]}
+  local rc
+  if [ -t 2 ]; then
+    # keep stderr on the terminal so the live progress board/bar works (it needs a TTY);
+    # only the result tables (stdout) go to the log. The JSON in --out is complete either way.
+    "${SB[@]}" "$@" "${COMMON[@]}" --out "$OUT/$name.json" > >(tee "$OUT/$name.log")
+    rc=$?
+    wait 2>/dev/null || true
+  else
+    "${SB[@]}" "$@" "${COMMON[@]}" --out "$OUT/$name.json" 2>&1 | tee "$OUT/$name.log"
+    rc=${PIPESTATUS[0]}
+  fi
   if [ "$rc" -ne 0 ] && [ "$aborted" -eq 0 ]; then echo "FAILED($rc): $name" | tee -a "$OUT/failures.txt"; fail=1; fi
   [ "$aborted" -eq 0 ] && [ "$COOLDOWN" -gt 0 ] && sleep "$COOLDOWN"
   return 0
