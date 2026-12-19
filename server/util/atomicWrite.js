@@ -7,14 +7,11 @@ function ensureDir(filePath) {
 }
 
 /**
- * Atomic write that works even if an older root-owned 0600 file is in the way.
- *
- * Writes to a stable per-target, per-pid temp file (so a crashed write is
- * overwritten next time instead of piling up), then renames onto the target.
- * If rename fails (e.g. root-owned target), falls back to unlink + rename. It
- * never overwrites the target in place: a partial in-place write would destroy
- * the existing contents. The temp file is always removed on failure. Mode is
- * best-effort applied via chmod.
+ * Atomic write: writes to a per-target, per-pid temp file, then renames it onto the target.
+ * If the rename fails the error is thrown and the previous contents are left untouched (no
+ * unlink fallback, which could lose the old file). It never overwrites the target in place: a
+ * partial in-place write would destroy the existing contents. The temp file is always removed
+ * on failure. Mode is best-effort applied via chmod.
  *
  * @param {string} filePath Destination path.
  * @param {string} contents Text contents to write.
@@ -58,7 +55,7 @@ export default atomicWrite;
 
 /**
  * atomicWrite without blocking the event loop: the same temp-then-rename steps
- * and root-owned-target fallback, on fs.promises. The temp file has its own
+ * on fs.promises. The temp file has its own
  * name (`.async.tmp`), so a synchronous write of the same target — a shutdown
  * flush while this one is in flight — never shares it.
  *

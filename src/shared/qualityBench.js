@@ -319,6 +319,31 @@ export function qualityIntervals(rows) {
 }
 
 /**
+ * Conservative 95 % interval (points) for the paired difference A − B from the discordant counts,
+ * for equivalence calls. A percentile bootstrap collapses to a zero-width interval when few or no
+ * pairs disagree, which would "prove" equivalence from a handful of identical items. Here the
+ * discordance rate is bounded with a Wilson interval, and the split between the two directions with
+ * a second Wilson interval on the discordant pairs; the two are combined at their worst case, so the
+ * interval widens (never narrows) when evidence is sparse. With no pairs it is null.
+ * @param {number} onlyA pairs only A passed
+ * @param {number} onlyB pairs only B passed
+ * @param {number} n paired items
+ */
+export function conservativeDeltaCi(onlyA, onlyB, n) {
+  const nn = Math.floor(Number(n) || 0);
+  if (nn <= 0) return null;
+  const m = Math.max(0, Math.floor(onlyA) + Math.floor(onlyB));
+  const rate = wilsonInterval(m, nn) ?? [0, 100]; // percent, one decimal
+  const mLo = rate[0] / 100, mHi = rate[1] / 100; // share of discordant pairs
+  const theta = m ? wilsonInterval(onlyA, m) : [0, 100];
+  const tLo = theta[0] / 100, tHi = theta[1] / 100;
+  const lowSlope = 2 * tLo - 1, highSlope = 2 * tHi - 1; // delta = (2θ − 1) · discordant share
+  const lo = lowSlope < 0 ? lowSlope * mHi : lowSlope * mLo;
+  const hi = highSlope > 0 ? highSlope * mHi : highSlope * mLo;
+  return [Math.round(lo * 1000) / 10, Math.round(hi * 1000) / 10];
+}
+
+/**
  * Exact two-sided McNemar p-value from the discordant counts b and c:
  * p = min(1, 2 * sum_{i<=min(b,c)} C(b+c, i) / 2^(b+c)).
  * @param {number} b
@@ -402,6 +427,7 @@ export function compareQualityRuns(a, b, { margin = QUALITY_EQUIVALENCE_MARGIN_P
     const sa = a?.results?.categories?.[category] ?? {};
     const sb = b?.results?.categories?.[category] ?? {};
     const deltaCi = row.paired ? pairedDeltaBootstrapCi({ [category]: pairs }) : null;
+    const equivalenceCi = row.paired ? conservativeDeltaCi(row.onlyA, row.onlyB, row.paired) : null;
     rows.push({
       category,
       pctA: sa.pct ?? null,
@@ -417,7 +443,9 @@ export function compareQualityRuns(a, b, { margin = QUALITY_EQUIVALENCE_MARGIN_P
       pairedPctB: row.paired ? Math.round(((row.bothOk + row.onlyB) / row.paired) * 1000) / 10 : null,
       deltaPts: row.paired ? Math.round(((row.onlyA - row.onlyB) / row.paired) * 1000) / 10 : null,
       deltaCi,
-      equivalent: row.paired >= 20 && deltaCi != null && deltaCi[0] >= -margin && deltaCi[1] <= margin,
+      /** Conservative interval the equivalence call uses (the bootstrap deltaCi is descriptive). */
+      equivalenceCi,
+      equivalent: row.paired >= 20 && equivalenceCi != null && equivalenceCi[0] >= -margin && equivalenceCi[1] <= margin,
       margin,
       p,
       pAdj: p,
@@ -466,6 +494,7 @@ export function compareQualityOverall(a, b, { margin = QUALITY_EQUIVALENCE_MARGI
   }
   if (!paired) return null;
   const deltaCi = deltas.length ? pairedDeltaBootstrapCi(pairsByCategory) : null;
+  const equivalenceCi = conservativeDeltaCi(onlyA, onlyB, paired);
   return {
     categories: deltas.length,
     paired,
@@ -475,7 +504,10 @@ export function compareQualityOverall(a, b, { margin = QUALITY_EQUIVALENCE_MARGI
     p: mcnemarExactP(onlyA, onlyB),
     deltaPts: deltas.length ? Math.round((deltas.reduce((n, d) => n + d, 0) / deltas.length) * 1000) / 10 : null,
     deltaCi,
-    equivalent: paired >= 20 && deltaCi != null && deltaCi[0] >= -margin && deltaCi[1] <= margin,
+    equivalenceCi,
+    // Needs both the (descriptive) stratified bootstrap and the conservative pooled interval inside the margin.
+    equivalent: paired >= 20 && deltaCi != null && deltaCi[0] >= -margin && deltaCi[1] <= margin
+      && equivalenceCi != null && equivalenceCi[0] >= -margin && equivalenceCi[1] <= margin,
     margin,
   };
 }

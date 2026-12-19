@@ -14,7 +14,7 @@ Vendored from **MiaAI-Lab/sparkDash** (https://github.com/MiaAI-Lab/sparkDash)
 Files under `server/` and `src/` originate from that commit. The following files have local reliability
 patches and no longer match upstream byte for byte: `server/collectors/DecodeBench.js`,
 `server/collectors/LlmStreaming.js`, `server/collectors/PrefillBench.js`,
-`server/collectors/QualityBench.js`, `server/collectors/qualityFidelity.js`, `server/util/atomicWrite.js`,
+`server/collectors/QualityBench.js`, `server/collectors/qualityEngine.js`, `server/collectors/qualityFidelity.js`, `server/util/atomicWrite.js`,
 and `src/shared/qualityBench.js`. Their changes are described
 in the project assessment and summarized in the README. `UPSTREAM.sha256` records the current checked-in
 versions of the vendored files, including those patches.

@@ -9,7 +9,7 @@ The CLI starts those job managers, follows the run, and prints or saves results.
 collector changes improves stream validation, score handling, persistence reporting, and decode timing.
 
 ```bash
-unzip sparkdash-bench.zip && cd sparkdash-bench
+git clone https://github.com/johnlockejrr/sparkbench.git && cd sparkbench
 npm install
 npm run selftest                       # offline check against a built-in mock server
 node bin/sparkbench.js --help          # or: npm link, then just `sparkbench`
@@ -53,7 +53,7 @@ Taken from sparkDash's README and code.
   hours, not minutes. To check one thing quickly use `--categories gsm8k,mmlupro`. A named preset (`default`,
   `all`) is the only thing that produces a headline overall score; a custom category list is a partial run.
 - **Ctrl-C cancels cleanly and keeps every scored row.** `sparkbench quality --resume <id>` runs only what is left.
-  A killed process is recovered the same way on the next start. Resume always continues against the original
+  A killed process (even SIGKILL or a dropped SSH session) leaves a stale lock that the next start removes automatically, and its run is recovered the same way. Resume always continues against the original
   run's target and model (from its record), so `--url` then only supplies the API key and may be omitted.
   Note resume searches the manager's history (the last 30 quality runs per target), not the `runs/` archive:
   a run that has aged out of that history can be shown/compared but not resumed, and sparkbench says so.
@@ -81,7 +81,7 @@ sparkbench compare <mlfix-id> <base-id>      # A under test, B reference; positi
 ```
 
 Both runs must come from the same suite and scoring version. A difference only counts when it clears the Holm-
-corrected McNemar test; "about the same" means the interval of the paired difference sits inside ±2 points. The
+corrected McNemar test; "about the same" means a conservative interval on the paired difference (Wilson bounds on the discordance rate and on its direction, so sparse data widens it) sits inside ±2 points, with at least 20 pairs; a handful of identical items is never enough. The bootstrap interval shown beside the delta is descriptive. The
 suite is English-heavy, so it can tell you a multilingual fix did no harm; it cannot tell you the fix works.
 
 ## Looping over several models with basalt-bench-remote.sh

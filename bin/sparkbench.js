@@ -3,9 +3,9 @@
  * sparkbench — run sparkDash's Decode, Prefill and Quality benchmarks against any
  * OpenAI-compatible API, without the dashboard.
  *
- * This file is the only new code. The benchmark logic is sparkDash's own, vendored unchanged
- * under server/ and src/ (see UPSTREAM.md); this CLI starts its job managers the same way the
- * dashboard's HTTP routes do, follows the job, and prints the result.
+ * This file is the CLI. The benchmark logic is sparkDash's own, vendored under server/ and src/
+ * with a few local reliability patches (see UPSTREAM.md); this CLI starts its job managers the
+ * same way the dashboard's HTTP routes do, follows the job, and prints the result.
  */
 
 import fs from "node:fs";
@@ -178,31 +178,61 @@ fs.mkdirSync(STATE, { recursive: true });
 // `history`) would corrupt a run in progress. A lock file with the owner's pid prevents that.
 const LOCK = path.join(STATE, "run.lock");
 const READ_ONLY = new Set(["models", "history", "show", "compare"]);
+function readOwnerFile(dir) {
+  try { return fs.readFileSync(path.join(dir, "owner"), "utf8").trim(); } catch { return null; }
+}
+// -1: no owner file (a contender may be between mkdir and writing it), 0: owner is dead/unparseable, >0: live pid.
 function lockOwner() {
-  let pid = 0;
-  try { pid = Number(fs.readFileSync(path.join(LOCK, "owner"), "utf8").trim().split(/\s+/)[0]); } catch { return -1; }
-  if (!pid) return 0;
+  const text = readOwnerFile(LOCK);
+  if (text == null || text === "") return -1;
+  const pid = Number(text.split(/\s+/)[0]);
+  if (!Number.isInteger(pid) || pid <= 0) return 0;
   try { process.kill(pid, 0); return pid; } catch (e) { return e.code === "EPERM" ? pid : 0; }
 }
 let ownsLock = false;
-// Token so the exit handler only ever removes *our* lock, never one taken after ours was stolen as stale.
+let following = false; // true while follow() owns SIGINT/SIGTERM/SIGHUP (it cancels the job cleanly)
 const LOCK_TOKEN = `${process.pid} ${cmd} ${Date.now()}-${Math.random().toString(36).slice(2)}`;
-function acquireLock() {
-  try { fs.mkdirSync(LOCK); }
-  catch (e) {
-    if (e.code !== "EEXIST") die(`cannot create ${LOCK}: ${e.message}`);
-    const owner = lockOwner();
-    die(owner > 0 ? `another sparkbench run (pid ${owner}) is using ${STATE}. Wait for it, or give this one its own --state-dir.` : `a lock exists at ${LOCK} without a valid owner. Verify that no sparkbench process is running, then remove the stale lock at that path.`);
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// A lock whose owner died (SIGKILL, OOM, power loss) is reclaimed: the dead lock directory is renamed
+// away (atomic, so only one contender wins) and removed, then the lock is taken normally.
+function reclaimStaleLock() {
+  const seen = readOwnerFile(LOCK);
+  const aside = `${LOCK}.stale-${process.pid}-${Date.now()}`;
+  try { fs.renameSync(LOCK, aside); } catch { return; } // someone else reclaimed or released it first
+  // If what we moved aside is not the dead lock we inspected, we moved a live lock: put it back.
+  if (readOwnerFile(aside) !== seen) {
+    try { fs.renameSync(aside, LOCK); } catch { /* best effort */ }
+    die(`lost a race for the state lock at ${LOCK}; try again`);
   }
-  fs.writeFileSync(path.join(LOCK, "owner"), `${LOCK_TOKEN}\n`, { flag: "wx" });
+  fs.rmSync(aside, { recursive: true, force: true });
+  err(yellow(`note: removed a stale lock left by a sparkbench process that died (${seen ? seen.split(/\s+/)[0] : "unknown pid"})`));
+}
+function acquireLock() {
+  for (let attempt = 0; ; attempt++) {
+    try { fs.mkdirSync(LOCK); break; }
+    catch (e) {
+      if (e.code !== "EEXIST") die(`cannot create ${LOCK}: ${e.message}`);
+      let owner = lockOwner();
+      // No owner file yet: probably a contender mid-acquire. Give it a moment before judging.
+      for (let i = 0; owner === -1 && i < 20; i++) { sleepSync(50); owner = lockOwner(); }
+      if (owner > 0) die(`another sparkbench run (pid ${owner}) is using ${STATE}. Wait for it, or give this one its own --state-dir.`);
+      if (attempt >= 3) die(`cannot take the lock at ${LOCK}; remove it if no sparkbench process is running`);
+      if (owner === -1) { try { fs.rmdirSync(LOCK); } catch { /* not empty or gone */ } continue; } // empty lock dir: crashed mid-acquire
+      reclaimStaleLock();
+    }
+  }
+  try { fs.writeFileSync(path.join(LOCK, "owner"), `${LOCK_TOKEN}\n`, { flag: "wx" }); }
+  catch (e) { try { fs.rmdirSync(LOCK); } catch { /* ignore */ } die(`cannot write the lock owner file: ${e.message}`); }
   ownsLock = true;
   process.on("exit", () => {
     if (!ownsLock) return;
-    try { if (fs.readFileSync(path.join(LOCK, "owner"), "utf8").trim() === LOCK_TOKEN) { fs.unlinkSync(path.join(LOCK, "owner")); fs.rmdirSync(LOCK); } } catch { /* already gone */ }
+    try { if (readOwnerFile(LOCK) === LOCK_TOKEN) { fs.unlinkSync(path.join(LOCK, "owner")); fs.rmdirSync(LOCK); } } catch { /* already gone */ }
   });
+  // Outside follow(), a hang-up (closed terminal / dropped SSH) or SIGTERM must still release the lock.
+  for (const [sig, code] of [["SIGHUP", 129], ["SIGTERM", 143]]) process.on(sig, () => { if (!following) process.exit(code); });
 }
 const liveRunElsewhere = READ_ONLY.has(cmd);
-if (!READ_ONLY.has(cmd) && cmd !== "help") acquireLock();
+if (!READ_ONLY.has(cmd)) acquireLock();
 
 // The managers read these at import time, so they must be set before the dynamic imports below.
 // While another process owns a live run, read-only commands get throwaway checkpoint paths so they
@@ -297,8 +327,8 @@ async function follow(kind, job, sparkId, describe) {
     err(`\nsparkbench: cancelling ${kind} run ${benchId.slice(0, 8)}… (Ctrl-C again to quit at once)`);
     mgr.cancel(sparkId, benchId);
   };
-  process.on("SIGINT", onSigint);
-  process.on("SIGTERM", onSigint);
+  following = true;
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, onSigint);
   let lastPrint = 0, lastMsg = "";
   let cur = job;
   for (;;) {
@@ -311,8 +341,8 @@ async function follow(kind, job, sparkId, describe) {
     }
     await new Promise((r) => setTimeout(r, 400));
   }
-  process.off("SIGINT", onSigint);
-  process.off("SIGTERM", onSigint);
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(sig, onSigint);
+  following = false;
   if (tty) process.stderr.write("\r\x1b[K");
   return mgr.getJob(benchId, { full: true }) || cur;
 }
@@ -425,7 +455,7 @@ function printDecode(job) {
     fmt(r.aggregatePrefillTps, 0),
   ]);
   console.log(table(["conc", "streams ok", "agg tok/s", "per-stream", "min–max", "TTFT", "prefill tok/s"], rows, ["l"]));
-  console.log(dim("\ndecode tok/s = (completion tokens − 1) ÷ (last − first token), per stream; agg = sum over the wave."));
+  console.log(dim("\ndecode tok/s = (completion tokens − 1) ÷ (last − first token), per stream; agg = total decode tokens ÷ the wave's first-to-last window."));
 }
 
 function printPrefill(job) {
@@ -488,10 +518,10 @@ function printCompare(a, b) {
   const rows = shared.compareQualityRuns(a, b);
   if (!rows.length) { console.log(yellow("The two runs share no scored categories.")); return false; }
   const out = rows.map((r) => {
-    const verdict = r.verdict === "different" ? (r.deltaPts > 0 ? green("A better") : red("B better")) : r.verdict === "same" ? "identical outcomes" : r.equivalent ? "about the same" : "not enough evidence";
+    const verdict = r.verdict === "unscored" ? dim("unscored (no pairs)") : r.verdict === "different" ? (r.deltaPts > 0 ? green("A better") : red("B better")) : r.verdict === "same" ? (r.equivalent ? "identical outcomes" : "identical, too few to show equivalence") : r.equivalent ? "about the same" : "not enough evidence";
     return [
       shared.QUALITY_CATEGORY_LABELS[r.category] || r.category,
-      `${fmt(r.pctA)}%`, `${fmt(r.pctB)}%`,
+      r.pctA == null ? "–" : `${fmt(r.pctA)}%`, r.pctB == null ? "–" : `${fmt(r.pctB)}%`,
       `${r.paired}${r.excluded ? ` (+${r.excluded} unscored)` : ""}`,
       r.onlyA, r.onlyB,
       `${r.deltaPts > 0 ? "+" : ""}${fmt(r.deltaPts)}${r.deltaCi ? ` [${fmt(r.deltaCi[0])}, ${fmt(r.deltaCi[1])}]` : ""}`,
@@ -504,7 +534,8 @@ function printCompare(a, b) {
   if (o) {
     console.log(`\n${bold("pooled")} ${o.paired} paired items · A−B ${o.deltaPts > 0 ? "+" : ""}${fmt(o.deltaPts)} pts${o.deltaCi ? ` [${fmt(o.deltaCi[0])}, ${fmt(o.deltaCi[1])}]` : ""} · McNemar p ${o.p < 0.001 ? "<0.001" : fmt(o.p, 3)} · ${o.equivalent ? green(`equivalent within ±${o.margin} pts`) : "not shown equivalent"}`);
   }
-  console.log(dim("\nOnly rows both runs scored are paired. 'identical outcomes' means the two runs agreed on every paired item of that category."));
+  console.log(dim("\nOnly rows both runs scored are paired. 'identical' means the two runs agreed on every paired item of that category."));
+  console.log(dim("'about the same' needs a conservative interval on the paired difference inside ±" + (o?.margin ?? 2) + " pts and at least 20 pairs. Pooled: the delta is the mean of the category deltas; the p-value is one exact McNemar test over all pooled items."));
   return true;
 }
 
@@ -583,7 +614,7 @@ function validateSpeedOptions(m) {
   if (flags.context && Number(flags.context) !== 0 && !sharedPrefill.parseContextSize(flags.context, m.contextLength || undefined)) die(`--context "${flags.context}" is invalid for this model`, 2);
   const prefillDefaults = PREFILL_BENCH_DEFAULTS;
   if (flags.sizes) {
-    const sizes = String(flags.sizes).split(",").map((part) => part.trim());
+    const sizes = String(flags.sizes).split(",").map((part) => part.trim()).filter(Boolean);
     if (!sizes.length || sizes.some((size) => !sharedPrefill.parseContextSize(size, 100_000_000))) die("--sizes contains an invalid context size", 2);
   } else if (!prefillDefaults.defaultContextSizes.length) {
     die("no default prefill sizes are configured", 2);
@@ -625,12 +656,15 @@ function findRun(prefix) {
   if (!hits.length) die(`no saved run starts with "${prefix}" in ${STATE}`);
   if (hits.length > 1) die(`"${prefix}" matches ${hits.length} runs; use more characters`);
   const hit = hits[0];
-  if (hit.job.results?.items || Array.isArray(hit.job.results)) return hit;
+  // Index rows are compact summaries; a quality run from history may also lack its items. Load the full record.
+  const needFull = hit.summary || (hit.kind === "quality" && !hit.job.results?.items);
+  if (!needFull) return hit;
   try {
     const full = JSON.parse(fs.readFileSync(path.join(ARCHIVE, `${hit.kind}-${hit.job.benchId}.json`), "utf8"));
     if (full?.benchId !== hit.job.benchId || !full.results) throw new Error("invalid archived run");
-    return { ...hit, job: full };
+    return { ...hit, job: full, summary: false };
   } catch (e) {
+    if (!hit.summary) return hit;
     die(`cannot load archived run ${hit.job.benchId}: ${e.message}`);
   }
 }
@@ -710,7 +744,7 @@ function historyRuns() {
     if (!Array.isArray(summaries)) throw new Error("invalid archive index");
     for (const row of summaries) {
       if (!row || typeof row.benchId !== "string" || !MANAGERS[row.kind] || !row.config) continue;
-      if (!out.has(row.benchId)) out.set(row.benchId, { kind: row.kind, sparkId: row.sparkId, job: row });
+      if (!out.has(row.benchId)) out.set(row.benchId, { kind: row.kind, sparkId: row.sparkId, job: row, summary: true });
     }
     return [...out.values()];
   } catch {
@@ -777,8 +811,7 @@ try {
         const collected = [];
         const okDecode = await cmdDecode(t, m, collected);
         if (!okDecode) {
-          for (const row of collected) archive(row.kind, row.job);
-          ok = finishSpeed(collected);
+          ok = finishSpeed(collected); // decode was already archived by finish()
         } else {
           await cmdPrefill(t, m, collected);
           ok = finishSpeed(collected);

@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { compareQualityRuns } from "../src/shared/qualityBench.js";
+import http from "node:http";
+import { compareQualityRuns, compareQualityOverall } from "../src/shared/qualityBench.js";
 import { parsePromptLogprobs } from "../server/collectors/qualityFidelity.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,7 +22,7 @@ const mock = spawn(process.execPath, [path.join(ROOT, "test/mock-server.mjs"), "
       const res = await fetch(`http://127.0.0.1:${PORT}/v1/models`, { headers: { Authorization: "Bearer k3y" }, signal: AbortSignal.timeout(1000) });
       if (res.ok) break;
     } catch { /* not up yet */ }
-    if (Date.now() > deadline) throw new Error(`mock server did not come up on port ${PORT} within 15s`);
+    if (Date.now() > deadline) { mock.kill(); fs.rmSync(state, { recursive: true, force: true }); throw new Error(`mock server did not come up on port ${PORT} within 15s`); }
     await new Promise((r) => setTimeout(r, 100));
   }
 }
@@ -85,6 +86,93 @@ try {
   step("fidelity rejects null log probabilities", () => {
     assert.match(parsePromptLogprobs([{}, { "7": { logprob: null } }], [7, 7], 5).error, /missing/);
   });
+  const tmp = (name) => fs.mkdtempSync(path.join(os.tmpdir(), `sparkbench-${name}-`));
+  const cli = (args, opts = {}) => spawnSync(process.execPath, [path.join(ROOT, "bin/sparkbench.js"), ...args], { encoding: "utf8", timeout: 60_000, ...opts });
+  const qrun = (id, items) => ({ benchId: id, kind: "quality", sparkId: "x:1", status: "completed", startedAt: 1, config: { modelId: `m-${id[0]}`, suiteVersion: 2, scoringVersion: 2 }, results: { categories: {}, items }, progress: { done: 1, total: 1 } });
+  const pairsOf = (cat, n, okA, okB) => Array.from({ length: n }, (_, i) => ({ a: { id: `${cat}${i}`, category: cat, ok: okA(i) }, b: { id: `${cat}${i}`, category: cat, ok: okB(i) } }));
+
+  step("show returns the full record for a run known only from the archive index", () => {
+    const dir = tmp("show"); fs.mkdirSync(path.join(dir, "runs"));
+    const id = "cccccccc-1111-2222-3333-444444444444";
+    const full = { benchId: id, kind: "decode", sparkId: "x:1", status: "completed", startedAt: 1, durationMs: 5, config: { modelId: "m", host: "h", port: 1, promptType: "prose", maxTokens: 64, temperature: 0.7 }, results: [{ concurrency: 1, streamsOk: 1, streamsFailed: 0, aggregateDecodeTps: 99, meanDecodeTps: 99 }] };
+    fs.writeFileSync(path.join(dir, "runs", `decode-${id}.json`), JSON.stringify(full));
+    fs.writeFileSync(path.join(dir, "runs-index.json"), JSON.stringify([{ benchId: id, kind: "decode", sparkId: "x:1", status: "completed", startedAt: 1, config: full.config, results: [{ concurrency: 1, aggregateDecodeTps: 99 }] }]));
+    const r = cli(["show", "cccccccc", "--state-dir", dir, "--json"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).results[0].streamsOk, 1);
+    assert.doesNotMatch(cli(["show", "cccccccc", "--state-dir", dir]).stdout, /undefined|NaN/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  step("a lock left by a dead process is reclaimed, a live one still refuses", () => {
+    const dir = tmp("lock");
+    const dead = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], { encoding: "utf8" }).stdout.trim();
+    fs.mkdirSync(path.join(dir, "run.lock")); fs.writeFileSync(path.join(dir, "run.lock", "owner"), `${dead} decode 1-x\n`);
+    const args = ["decode", "--url", `http://127.0.0.1:${PORT}`, "--api-key", "k3y", "--state-dir", dir, "--quiet", "--concurrency", "1", "--max-tokens", "64", "--thinking", "off"];
+    const ok = cli(args);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stderr, /removed a stale lock/);
+    assert.ok(!fs.existsSync(path.join(dir, "run.lock")), "lock released after the run");
+    fs.mkdirSync(path.join(dir, "run.lock")); fs.writeFileSync(path.join(dir, "run.lock", "owner"), `${process.pid} decode 1-x\n`);
+    const busy = cli(args);
+    assert.equal(busy.status, 1);
+    assert.match(busy.stderr, /another sparkbench run/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  step("compare prints 'unscored' for a category without pairs, and a zero-width interval is not equivalence", () => {
+    const dir = tmp("cmp"); fs.mkdirSync(path.join(dir, "runs"));
+    const a = [{ id: "q0", category: "qa", ok: false, error: "timeout" }], b = [{ id: "q0", category: "qa", ok: false, error: "timeout" }];
+    for (const { a: x, b: y } of pairsOf("gsm8k", 30, () => true, () => true)) { a.push(x); b.push(y); }
+    for (const [id, items] of [["aaaaaaaa-0000-0000-0000-000000000001", a], ["bbbbbbbb-0000-0000-0000-000000000002", b]]) fs.writeFileSync(path.join(dir, "runs", `quality-${id}.json`), JSON.stringify(qrun(id, items)));
+    const r = cli(["compare", "aaaaaaaa", "bbbbbbbb", "--state-dir", dir]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /unscored \(no pairs\)/);
+    assert.match(r.stdout, /identical, too few to show equivalence/);
+    assert.doesNotMatch(r.stdout, /NaN|undefined/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  step("equivalence needs enough pairs: 30 identical is not equivalent, 400 identical is", () => {
+    const mk = (n) => { const ps = pairsOf("gsm8k", n, () => true, () => true); return [qrun("a", ps.map((p) => p.a)), qrun("b", ps.map((p) => p.b))]; };
+    assert.equal(compareQualityRuns(...mk(30))[0].equivalent, false);
+    assert.equal(compareQualityOverall(...mk(30)).equivalent, false);
+    assert.equal(compareQualityRuns(...mk(400))[0].equivalent, true);
+    const ps = pairsOf("gsm8k", 300, () => true, (i) => i >= 40); // 40 only-A: clearly different
+    assert.equal(compareQualityRuns(qrun("a", ps.map((p) => p.a)), qrun("b", ps.map((p) => p.b)))[0].equivalent, false);
+  });
+  await (async () => {
+    // A hang-up (closed terminal, dropped SSH) must stop the run and release the state lock.
+    const slowPort = PORT + 100, dir = tmp("hup");
+    const slow = spawn(process.execPath, [path.join(ROOT, "test/mock-server.mjs"), "--port", String(slowPort), "--tps", "20"], { stdio: "ignore" });
+    try {
+      for (let i = 0; i < 100; i++) { try { if ((await fetch(`http://127.0.0.1:${slowPort}/v1/models`)).ok) break; } catch { /* not up */ } await new Promise((r) => setTimeout(r, 100)); }
+      const child = spawn(process.execPath, [path.join(ROOT, "bin/sparkbench.js"), "decode", "--url", `http://127.0.0.1:${slowPort}`, "--state-dir", dir, "--quiet", "--concurrency", "1", "--max-tokens", "2048", "--thinking", "off"], { stdio: "ignore" });
+      const exited = new Promise((res) => child.on("exit", (code, sig) => res({ code, sig })));
+      await new Promise((r) => setTimeout(r, 2000));
+      assert.ok(fs.existsSync(path.join(dir, "run.lock")), "lock held while running");
+      child.kill("SIGHUP");
+      const end = await Promise.race([exited, new Promise((r) => setTimeout(() => r("timeout"), 15_000))]);
+      assert.notEqual(end, "timeout", "process did not exit after SIGHUP");
+      assert.ok(!fs.existsSync(path.join(dir, "run.lock")), "lock released after SIGHUP");
+      console.log("ok   SIGHUP stops a run and releases the lock");
+    } catch (e) { failed = true; console.log(`FAIL SIGHUP: ${e.message}`); }
+    slow.kill(); fs.rmSync(dir, { recursive: true, force: true });
+  })();
+  await (async () => {
+    // fetchModelInfo must use the requested model's entry, never the first model's context length.
+    const dir = tmp("info");
+    const srv = http.createServer((q, r) => { r.writeHead(200, { "content-type": "application/json" }); r.end(JSON.stringify({ data: [{ id: "small", max_model_len: 8192 }, { id: "big" }, { id: "huge", max_model_len: 1048576 }] })); });
+    await new Promise((res) => srv.listen(0, "127.0.0.1", res));
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    Object.assign(process.env, { QUALITY_BENCH_HISTORY_PATH: path.join(dir, "q.json"), QUALITY_BENCH_ACTIVE_PATH: path.join(dir, "qa.json"), QUALITY_BENCH_REFERENCES_PATH: path.join(dir, "refs.json"), QUALITY_FIDELITY_DIR: path.join(dir, "fid") });
+    try {
+      const { fetchModelInfo } = await import("../server/collectors/QualityBench.js");
+      assert.equal((await fetchModelInfo(base)).contextLength, 8192);
+      assert.equal((await fetchModelInfo(base, { modelId: "huge" })).contextLength, 1048576);
+      assert.deepEqual(await fetchModelInfo(base, { modelId: "big" }), { modelId: "big", contextLength: null });
+      assert.deepEqual(await fetchModelInfo(base, { modelId: "nope" }), { modelId: null, contextLength: null });
+      console.log("ok   fetchModelInfo uses the requested model's own context length");
+    } catch (e) { failed = true; console.log(`FAIL fetchModelInfo: ${e.message}`); }
+    srv.close(); fs.rmSync(dir, { recursive: true, force: true });
+  })();
   step("history lists the archived runs (decode, prefill, quality, speed's two)", () => {
     const r = spawnSync(process.execPath, [path.join(ROOT, "bin/sparkbench.js"), "history", "--json", "--state-dir", state], { encoding: "utf8", timeout: 30_000 });
     assert.equal(JSON.parse(r.stdout).length, 5);

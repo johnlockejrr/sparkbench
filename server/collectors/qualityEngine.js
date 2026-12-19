@@ -15,7 +15,7 @@
 
 import { fetch as undiciFetch } from "undici";
 import { LLM_STREAM_AGENT } from "./LlmStreaming.js";
-import { engineRecordLine } from "../../src/shared/qualityBench.js";
+import { engineRecordLine, qualityRowUnscored } from "../../src/shared/qualityBench.js";
 
 const PROBE_TIMEOUT_MS = 20_000;
 const PROBE_PROMPT = "The quick brown fox jumps over the lazy dog.";
@@ -243,7 +243,8 @@ export async function probeEngine(baseUrl, { modelId = null, apiKey = null, sign
 export function noiseSummary(primary, passes, primaryConcurrency) {
   if (!Array.isArray(passes) || !passes.length) return null;
   const byId = new Map((primary || []).map((r) => [r.id, r]));
-  const scored = (r) => r && !r.error && !r.disputed && !(r.ok === false && r.finishReason === "length");
+  // Same rule as the score itself: a reply cut off after committing to an answer still counts.
+  const scored = (r) => r && !qualityRowUnscored(r);
   const out = { primaryConcurrency, passes: [] };
   for (const p of passes) {
     /** @type {Record<string, { pairs: number, discordant: number, identical: number, flipPct: number | null }>} */

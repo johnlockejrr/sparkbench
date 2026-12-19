@@ -14,6 +14,7 @@
     "undici": "8.13.1"
   },
   "scripts": {
-    "selftest": "node test/selftest.mjs"
+    "selftest": "node test/selftest.mjs",
+    "test": "node test/selftest.mjs"
   }
 }

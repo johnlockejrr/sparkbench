@@ -121,9 +121,11 @@ export function normalizeQualityOptions(raw = {}) {
 
 /**
  * Model id + context length from `/v1/models` (vLLM max_model_len, ds4/others
- * context_length). Best-effort: returns nulls on any failure.
+ * context_length). Best-effort: returns nulls on any failure. With `modelId`, only that model's
+ * entry is used (never another model's context length); an id the server does not list yields
+ * nulls. Without it, the first entry is used.
  */
-export async function fetchModelInfo(baseUrl, { apiKey = null, signal = null } = {}) {
+export async function fetchModelInfo(baseUrl, { apiKey = null, signal = null, modelId = null } = {}) {
   /** @type {Record<string, string>} */
   const headers = { Accept: "application/json" };
   const key = apiKey != null ? String(apiKey).trim() : "";
@@ -137,7 +139,8 @@ export async function fetchModelInfo(baseUrl, { apiKey = null, signal = null } =
     });
     if (!res.ok) return { modelId: null, contextLength: null };
     const data = await res.json();
-    const first = Array.isArray(data?.data) ? data.data[0] : null;
+    const list = Array.isArray(data?.data) ? data.data : [];
+    const first = modelId ? list.find((m) => m?.id === modelId) ?? null : list[0] ?? null;
     const ctx = Number(first?.max_model_len ?? first?.context_length ?? first?.meta?.n_ctx_train);
     return {
       modelId: typeof first?.id === "string" ? first.id : null,
@@ -1101,7 +1104,7 @@ export class QualityBenchManager {
 
       if (!signal.aborted && (!job.config.modelId || job.config.contextLength == null)) {
         job.progress.message = "Reading /v1/models…";
-        const info = await fetchModelInfo(baseUrl, { apiKey: job._apiKey, signal });
+        const info = await fetchModelInfo(baseUrl, { apiKey: job._apiKey, signal, modelId: job.config.modelId || null });
         if (!job.config.modelId && info.modelId) job.config.modelId = info.modelId;
         if (job.config.contextLength == null && info.contextLength) job.config.contextLength = info.contextLength;
       }
