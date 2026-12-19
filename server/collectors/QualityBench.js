@@ -929,6 +929,8 @@ export class QualityBenchManager {
         categoryTotal: 0,
         done,
         total: record.progress.total,
+        // Per-category throughput counters keep accumulating across a resume (no live segment carried over).
+        categoryStats: Object.fromEntries(Object.entries(record.progress.categoryStats || {}).map(([k, v]) => [k, { ...v, segStart: null }])),
         message: `Resuming from ${done.toLocaleString("en-US")} scored items…`,
       },
       results: { ...emptyResults(), items, skippedLongSizes: record.results.skippedLongSizes || [], ...(passes ? { passes } : {}) },
@@ -1204,6 +1206,12 @@ export class QualityBenchManager {
           job.progress.message = `${QUALITY_CATEGORY_LABELS[category]}${passTag}…`;
           this._checkpointActive();
 
+          // Local patch (sparkbench): wall-clock and token counters per category (primary pass only), so
+          // the CLI can show throughput. activeMs is time spent inside the category; segStart marks a live segment.
+          const pstat = pass.index === 0
+            ? ((job.progress.categoryStats ||= {})[category] ||= { activeMs: 0, segStart: null, completionTokens: 0, promptTokens: 0, items: 0 })
+            : null;
+          if (pstat) pstat.segStart = Date.now();
           const width = category === "long" || category === "fidelity" ? 1 : pass.concurrency;
           let next = 0;
           const worker = async () => {
@@ -1252,6 +1260,11 @@ export class QualityBenchManager {
               if (row.model && !job.config.modelId) job.config.modelId = row.model;
               delete row.model;
               sink.push(row);
+              if (pstat && !row.error) {
+                pstat.completionTokens += Number(row.completionTokens) || 0;
+                pstat.promptTokens += Number(row.promptTokens) || 0;
+                pstat.items += 1;
+              }
               job.progress.categoryDone += 1;
               job.progress.done += 1;
               if (row.error) {
@@ -1268,6 +1281,10 @@ export class QualityBenchManager {
             }
           };
           await Promise.all(Array.from({ length: Math.min(width, catItems.length) }, worker));
+          if (pstat && pstat.segStart != null) {
+            pstat.activeMs += Date.now() - pstat.segStart;
+            pstat.segStart = null;
+          }
         }
       }
 

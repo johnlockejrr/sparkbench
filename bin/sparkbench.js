@@ -21,7 +21,7 @@ const ROOT = path.resolve(HERE, "..");
 const BOOL_FLAGS = new Set(["json", "quiet", "help", "noise-floor", "no-color", "version", "verbose"]);
 // Every flag documented in HELP. Unknown flags are a usage error, not silently ignored:
 // a typo like --catagories would otherwise fall back to the (hours-long) default quality preset.
-const KNOWN_FLAGS = new Set([...BOOL_FLAGS, "url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "concurrency", "max-tokens", "type", "temperature", "thinking", "context", "sizes", "preset", "categories", "long-sizes", "long-items", "resume"]);
+const KNOWN_FLAGS = new Set([...BOOL_FLAGS, "url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "concurrency", "max-tokens", "type", "temperature", "thinking", "context", "sizes", "preset", "categories", "add", "long-sizes", "long-items", "resume"]);
 
 function parseArgs(argv) {
   const positional = [];
@@ -93,6 +93,7 @@ PREFILL
 QUALITY
   --preset NAME          default | all | quant-check                          (default: default)
   --categories a,b,c     qa reason arith track gsm8k mmlupro math500 mmlu follow long tokenizer fidelity divergence
+  --add a,b              extra categories on top of the preset (or of --categories), e.g. --add math500,tokenizer
   --concurrency N        parallel requests, 1–16                              (default 4)
   --long-sizes 32k,64k   needle-recall sizes for the 'long' category          (default 32k)
   --long-items N         items per size, 1–5                                  (default 3)
@@ -106,6 +107,7 @@ EXAMPLES
   sparkbench decode --url http://gx10-6100:8080 --model Cyber-Frost-35B --concurrency 1,2,4 --thinking off
   sparkbench prefill --url http://gx10-6100:8080 --model Cyber-Frost-35B --sizes 4k,16k,64k
   sparkbench quality --url http://gx10-6100:8080 --model Cyber-Frost-35B-MLfix --label mlfix-v3
+  sparkbench quality --url http://gx10-6100:8080 --model Cyber-Frost-35B --add math500,tokenizer
   sparkbench compare <id-of-mlfix> <id-of-base>
 `;
 
@@ -120,7 +122,7 @@ const commandFlags = {
   decode: ["url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "concurrency", "max-tokens", "type", "temperature", "thinking", "context", "json", "quiet", "no-color", "verbose"],
   prefill: ["url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "sizes", "json", "quiet", "no-color", "verbose"],
   speed: ["url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "concurrency", "max-tokens", "type", "temperature", "thinking", "context", "sizes", "json", "quiet", "no-color", "verbose"],
-  quality: ["url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "preset", "categories", "concurrency", "long-sizes", "long-items", "noise-floor", "resume", "json", "quiet", "no-color", "verbose"],
+  quality: ["url", "api-key", "api-key-file", "model", "backend", "out", "label", "state-dir", "preset", "categories", "add", "concurrency", "long-sizes", "long-items", "noise-floor", "resume", "json", "quiet", "no-color", "verbose"],
   history: ["state-dir", "json", "no-color"], show: ["state-dir", "json", "no-color"], compare: ["state-dir", "json", "no-color"],
 };
 if (!commandFlags[cmd]) usage(`unknown command "${cmd}"`);
@@ -260,6 +262,7 @@ const [{ decodeBenchManager, DECODE_BENCH_DEFAULTS }, { prefillBenchManager, PRE
   mod("server/util/atomicWrite.js"),
 ]);
 const { atomicWrite } = aw;
+const progressUi = await mod("src/cli/progress.js");
 const { qualityBenchManager, QUALITY_BENCH_DEFAULTS } = qb;
 const MANAGERS = { decode: decodeBenchManager, prefill: prefillBenchManager, quality: qualityBenchManager };
 
@@ -317,11 +320,15 @@ async function resolveModel(t) {
 // ─────────────────────────────────────────────────────────────── following a job
 
 const tty = process.stderr.isTTY && !flags.quiet && !flags.json;
-async function follow(kind, job, sparkId, describe) {
+const errStyle = process.stderr.isTTY && !flags["no-color"] && !("NO_COLOR" in process.env) ? progressUi.ansiStyle : progressUi.noStyle;
+// measure(job) -> { done, total } drives the bar and ETA; describe(job) is the job's own status text.
+async function follow(kind, job, sparkId, describe, measure = null) {
   const mgr = MANAGERS[kind];
   const benchId = job.benchId;
+  const live = new progressUi.LiveRegion(process.stderr);
   let interrupted = false;
   const onSigint = () => {
+    live.clear(); // the notice below must not be overwritten by the next redraw
     if (interrupted) { err("\nsparkbench: second interrupt, leaving now."); process.exit(130); }
     interrupted = true;
     err(`\nsparkbench: cancelling ${kind} run ${benchId.slice(0, 8)}… (Ctrl-C again to quit at once)`);
@@ -331,19 +338,41 @@ async function follow(kind, job, sparkId, describe) {
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, onSigint);
   let lastPrint = 0, lastMsg = "";
   let cur = job;
+  const t0 = Date.now();
+  const tracker = new progressUi.RateTracker();
+  let board = null;
   for (;;) {
     cur = mgr.getJob(benchId) || cur;
     if (cur.status !== "running") break;
+    const now = Date.now();
+    const m = measure ? measure(cur) : null;
+    if (m) tracker.add(now, m.done);
     if (!flags.quiet) {
       const line = describe(cur);
-      if (tty) process.stderr.write(`\r\x1b[K${dim(line)}`);
-      else if (line !== lastMsg && Date.now() - lastPrint > 15_000) { err(line); lastPrint = Date.now(); lastMsg = line; }
+      if (tty) {
+        const width = process.stderr.columns || 100, rows = process.stderr.rows || 24;
+        if (kind === "quality" && cur.config?.categories && !cur.config.noiseFloor && width >= 80) {
+          board ||= new progressUi.CategoryBoard(shared.QUALITY_CATEGORIES.filter((k) => cur.config.categories.includes(k)));
+          board.update(cur.progress);
+          if (board.order.length + 1 < rows) {
+            live.draw(progressUi.renderQualityBoard({ progress: cur.progress, board, labels: shared.QUALITY_CATEGORY_LABELS, tracker, now, elapsedMs: now - t0, width, style: errStyle }));
+          } else board = null;
+        }
+        if (!board || kind !== "quality") {
+          live.draw([m
+            ? progressUi.renderSingleLine({ done: m.done, total: m.total, elapsedMs: now - t0, etaMs: tracker.etaMs(now, m.done, m.total), message: line, width, style: errStyle })
+            : progressUi.truncateVisible(dim(line), width - 1)]);
+        }
+      } else if (line !== lastMsg && now - lastPrint > 15_000) {
+        const eta = m ? ` · ETA ${progressUi.formatEta(tracker.etaMs(now, m.done, m.total))}` : "";
+        err(`${line}${eta}`); lastPrint = now; lastMsg = line;
+      }
     }
     await new Promise((r) => setTimeout(r, 400));
   }
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(sig, onSigint);
   following = false;
-  if (tty) process.stderr.write("\r\x1b[K");
+  live.clear();
   return mgr.getJob(benchId, { full: true }) || cur;
 }
 
@@ -484,7 +513,8 @@ function printQuality(job) {
   ]));
   console.log();
   const cats = res.categories || {};
-  const rows = shared.QUALITY_CATEGORIES.filter((k) => cats[k]).map((k) => {
+  const keys = shared.QUALITY_CATEGORIES.filter((k) => cats[k]);
+  const rows = keys.map((k) => {
     const s = cats[k];
     if (k === "divergence") {
       const d = s.divergence || {};
@@ -499,12 +529,32 @@ function printQuality(job) {
     ].filter(Boolean).join(" · ");
     return [shared.QUALITY_CATEGORY_LABELS[k] || k, `${s.passed}/${s.scored ?? s.total}`, `${fmt(s.pct)}%`, ci, s.errors || "", s.truncated || "", notes];
   });
-  console.log(table(["category", "passed", "score", "95% CI", "errors", "truncated", "notes"], rows, ["l", "r", "r", "r", "r", "r", "l"]));
+  // Throughput per category: tokens ÷ the wall-clock time spent in the category, at this run's concurrency.
+  const stats = job.progress?.categoryStats || {};
+  const tps = (k, key) => {
+    const st = stats[k];
+    return st && st.activeMs > 1000 && st[key] > 0 ? Math.round(st[key] / (st.activeMs / 1000)).toLocaleString("en-US") : "–";
+  };
+  const withTps = Object.keys(stats).length > 0;
+  if (withTps) {
+    console.log(table(["category", "passed", "score", "95% CI", "errors", "truncated", "in tok/s", "out tok/s", "notes"],
+      rows.map((r, i) => [...r.slice(0, 6), tps(keys[i], "promptTokens"), tps(keys[i], "completionTokens"), r[6]]), ["l", "r", "r", "r", "r", "r", "r", "r", "l"]));
+  } else {
+    console.log(table(["category", "passed", "score", "95% CI", "errors", "truncated", "notes"], rows, ["l", "r", "r", "r", "r", "r", "l"]));
+  }
   console.log();
   if (res.fidelityUnsupported) console.log(yellow(`fidelity skipped: ${res.fidelityUnsupported} (the engine does not return prompt log-probabilities, so token-level loss cannot be measured)`));
   if ((res.skippedLongSizes || []).length) console.log(yellow(`long-context sizes skipped (do not fit the model context): ${res.skippedLongSizes.map(sharedPrefill.formatContextSize).join(", ")}`));
   if (res.overallPct != null) console.log(`${bold("overall")} ${bold(fmt(res.overallPct) + "%")}${res.overallCi ? dim(`  (95% CI ${fmt(res.overallCi[0])}–${fmt(res.overallCi[1])})`) : ""}`);
-  else console.log(dim("no overall: a custom category set is a partial run (use --preset default or all for a headline score)"));
+  else {
+    // A custom set that still contains every default category (e.g. the default preset with --add) gets a
+    // clearly labelled mean; any other custom set stays a partial run without one.
+    const pcts = keys.filter((k) => cats[k].pct != null).map((k) => cats[k].pct);
+    const hasDefaults = shared.QUALITY_DEFAULT_CATEGORIES.every((k) => cats[k]);
+    if (hasDefaults && pcts.length) console.log(`${bold("mean")} ${bold(fmt(pcts.reduce((a, b) => a + b, 0) / pcts.length) + "%")} ${dim(`of ${pcts.length} categories, equal weight each (default + extras: not comparable with a preset overall)`)}`);
+    else console.log(dim("no overall: a custom category set is a partial run (--preset default|all gives a headline score)"));
+  }
+  if (withTps) console.log(dim("tok/s = tokens ÷ time in the category at this concurrency (load-dependent, not per-stream speed)"));
   for (const w of res.warnings || []) console.log(yellow(`warning: ${typeof w === "string" ? w : w.message || JSON.stringify(w)}`));
   if (job.status !== "completed" && job.progress) console.log(yellow(`stopped at ${job.progress.done}/${job.progress.total} items — \`sparkbench quality --resume ${job.benchId.slice(0, 8)}\` continues it`));
 }
@@ -577,7 +627,7 @@ async function cmdDecode(t, m, collect = null) {
       promptType: flags.type, temperature, thinking, contextTokens,
     });
   } catch (e) { die(e.message, e.status === 400 ? 2 : 1); }
-  const done = await follow("decode", job, t.sparkId, (j) => `decode · ${j.progress.message} · ${j.progress.completedLevels}/${j.progress.totalLevels} levels${j.progress.liveTps ? ` · live ${fmt(j.progress.liveTps, 0)} tok/s` : ""}`);
+  const done = await follow("decode", job, t.sparkId, (j) => `decode · ${j.progress.message} · ${j.progress.completedLevels}/${j.progress.totalLevels} levels${j.progress.liveTps ? ` · live ${fmt(j.progress.liveTps, 0)} tok/s` : ""}`, (j) => ({ done: j.progress.completedLevels, total: j.progress.totalLevels }));
   return finish("decode", done, printDecode, collect);
 }
 
@@ -597,7 +647,7 @@ async function cmdPrefill(t, m, collect = null) {
       contextSizes: sizes, contextLength: m.contextLength,
     });
   } catch (e) { die(e.message, e.status === 400 ? 2 : 1); }
-  const done = await follow("prefill", job, t.sparkId, (j) => `prefill · ${j.progress.message} · ${j.progress.completedLevels}/${j.progress.totalLevels} sizes${j.progress.currentContext ? ` · now ${sharedPrefill.formatContextSize(j.progress.currentContext)}` : ""}`);
+  const done = await follow("prefill", job, t.sparkId, (j) => `prefill · ${j.progress.message} · ${j.progress.completedLevels}/${j.progress.totalLevels} sizes${j.progress.currentContext ? ` · now ${sharedPrefill.formatContextSize(j.progress.currentContext)}` : ""}`, (j) => ({ done: j.progress.completedLevels, total: j.progress.totalLevels }));
   return finish("prefill", done, printPrefill, collect);
 }
 
@@ -682,7 +732,7 @@ async function cmdQuality(t, m) {
     let job;
     try { job = qualityBenchManager.resumeRun(sparkId, rec.benchId, { lanIp: rec.config.host || t.host, apiKey: t.apiKey, backend: flags.backend || null }); }
     catch (e) { die(e.message); }
-    const done = await follow("quality", job, sparkId, qDescribe);
+    const done = await follow("quality", job, sparkId, qDescribe, qMeasure);
     return finish("quality", done, printQuality);
   }
   const preset = flags.preset ? PRESETS[String(flags.preset)] : PRESETS.default;
@@ -692,6 +742,12 @@ async function cmdQuality(t, m) {
     categories = String(flags.categories).split(",").map((s) => s.trim()).filter(Boolean);
     const bad = categories.filter((k) => !q.categories.includes(k));
     if (bad.length) die(`unknown categories: ${bad.join(", ")} (use ${q.categories.join(" ")})`, 2);
+  }
+  if (flags.add) {
+    const extra = String(flags.add).split(",").map((s) => s.trim()).filter(Boolean);
+    const bad = extra.filter((k) => !q.categories.includes(k));
+    if (bad.length || !extra.length) die(`--add: unknown categories: ${bad.join(", ") || "(none given)"} (use ${q.categories.join(" ")})`, 2);
+    categories = [...new Set([...categories, ...extra])];
   }
   const opts = {
     categories,
@@ -713,10 +769,11 @@ async function cmdQuality(t, m) {
   } catch (e) { die(e.message, e.status === 400 ? 2 : 1); }
   const total = job.progress?.total;
   if (!flags.quiet && !flags.json) err(dim(`quality · ${categories.join(", ")} · concurrency ${opts.concurrency}${total ? ` · ${total} requests` : ""}`));
-  const done = await follow("quality", job, t.sparkId, qDescribe);
+  const done = await follow("quality", job, t.sparkId, qDescribe, qMeasure);
   return finish("quality", done, printQuality);
 }
 const qDescribe = (j) => `quality · ${j.progress.message} · ${j.progress.done}/${j.progress.total} items`;
+const qMeasure = (j) => ({ done: j.progress.done, total: j.progress.total });
 
 function cmdHistory() {
   const kinds = positional[1] ? [positional[1]] : ["decode", "prefill", "quality"];
@@ -779,6 +836,7 @@ try {
     case "models": await cmdModels(); break;
     case "decode": case "prefill": case "speed": case "quality": {
       if (cmd === "quality" && flags.resume) {
+        for (const f of ["preset", "categories", "add"]) if (flags[f] != null) die(`--${f} cannot be combined with --resume (a resumed run keeps its original categories)`, 2);
         // Resume keeps the original run's target/model (its config is retained upstream), so
         // preflight *that* endpoint — not --url, which here only supplies the API key. --url
         // may therefore be omitted entirely when the key comes from env/--api-key-file.

@@ -19,7 +19,7 @@ and `src/shared/qualityBench.js`. Their changes are described
 in the project assessment and summarized in the README. `UPSTREAM.sha256` records the current checked-in
 versions of the vendored files, including those patches.
 
-New, not from upstream (also Apache-2.0): `bin/sparkbench.js`, `test/`, `package.json`, `README.md`, this file.
+New, not from upstream (also Apache-2.0): `bin/sparkbench.js`, `src/cli/progress.js`, `run.sh`, `scripts/`, `test/`, `package.json`, `README.md`, this file.
 
 ## What is deliberately left out
 

@@ -24,6 +24,7 @@ sparkbench models  --url $URL
 sparkbench decode  --url $URL --model Cyber-Frost-35B --concurrency 1,2,4 --thinking off
 sparkbench prefill --url $URL --model Cyber-Frost-35B --sizes 4k,16k,64k
 sparkbench quality --url $URL --model Cyber-Frost-35B-MLfix --label mlfix-v3
+sparkbench quality --url $URL --model Cyber-Frost-35B --add math500,tokenizer   # default preset + extras
 sparkbench history
 sparkbench compare <id-of-mlfix> <id-of-base>
 ```
@@ -46,12 +47,53 @@ Taken from sparkDash's README and code.
 | **quality** | A fixed, seeded suite at temperature 0, scored per category with a Wilson 95% interval (the overall score uses a bootstrap interval): QA, reasoning, arithmetic chain, state tracking, GSM8K (Platinum), MMLU-Pro; optionally MATH-500, MMLU, instruction following, long-context recall, tokenizer, fidelity and divergence. `--preset default\|all\|quant-check`. |
 | **compare** | Pairs two saved quality runs item by item: per category the paired difference with a bootstrap interval, an exact McNemar test with Holm correction, plus a pooled overall. Replies that errored, were cut off by `max_tokens`, or have a disputed reference are left out of the pairing, never counted as failures. |
 
+## Running a repeatable suite: run.sh
+
+`run.sh` runs decode, prefill and quality with settings pinned for a predictable, comparable result. It will not
+start without `--model`, `--api` and an API key source (`--api-key-file FILE`, env `SPARKBENCH_API_KEY`, or
+`--no-key` for open servers):
+
+```bash
+export SPARKBENCH_API_KEY=...           # or: --api-key-file ~/.sparkbench.key
+./run.sh --model Mistral-5-Nano --api http://192.168.1.227:8080
+./run.sh --model Mistral-5-Nano --api http://192.168.1.227:8080 --quick    # smoke test, a few minutes
+./run.sh --help
+```
+
+Defaults and why: a discarded warm-up request first (cold starts skew the first numbers); decode at concurrency
+1,2,4 for three prompt types plus a thinking-on run, **repeated 3 times** and reported as medians; decode
+temperature 0 (deterministic output, so speculative decoding sees the same text each time); prefill 4k–128k;
+quality at concurrency 4 over the default preset plus MATH-500 and Tokenizer; a 10 s cool-down between steps;
+the same fixed, seeded prompts every time. Use identical options for every model you compare.
+
+Results go to `runs/<model>/<timestamp>/` (`runs/<model>/latest` points at the newest): one JSON and log per step,
+`meta.json` (settings, sparkbench commit, node version), `models.json`, and `summary.md`. `runs/` ignores itself, so
+results are never committed. The run ids are also in sparkbench's history, so `sparkbench compare <idA> <idB>`
+works on the quality runs of two models. The summary is rebuilt any time with `node scripts/summarize.mjs <folder>`.
+
+## Progress display
+
+On a terminal, runs show a progress bar with elapsed time and an ETA. A quality run on a terminal at least 80
+columns wide also shows one row per category (done, running, pending) with its own bar and live completion tok/s.
+Narrower terminals, `--quiet`, `--json`, pipes and `--noise-floor` runs fall back to a single line, or (when not a
+terminal) a plain status line every 15 seconds that includes the ETA. The ETA uses the rate over the last minute,
+because categories differ a lot in cost per item; treat it as a rough guide, especially early in a run.
+
+The finished quality table adds `in tok/s` and `out tok/s` per category: prompt or completion tokens divided by the
+time spent in that category at the run's concurrency. They describe server throughput under that load (batching
+included), not per-stream speed; use `decode` and `prefill` for that. Runs saved before this feature show `–`.
+
+`--add a,b` extends the chosen preset (or `--categories` list) with more categories. A default preset plus extras is
+not a named preset, so it gets a clearly labelled equal-weight mean instead of a headline overall; compare such runs
+with `compare`, and use the same category list for every model.
+
 ## Things to know before a long run
 
 - **The default quality preset is 1,238 requests** (150 QA, 200 reasoning, 200 arithmetic, 200 state tracking,
   188 GSM8K, 300 MMLU-Pro), most with thinking on and up to 6k–8k output tokens. On a 35B-A3B model that is
   hours, not minutes. To check one thing quickly use `--categories gsm8k,mmlupro`. A named preset (`default`,
   `all`) is the only thing that produces a headline overall score; a custom category list is a partial run.
+  To add categories to the default, use `--add math500,tokenizer` (about 40% more requests with MATH-500).
 - **Ctrl-C cancels cleanly and keeps every scored row.** `sparkbench quality --resume <id>` runs only what is left.
   A killed process (even SIGKILL or a dropped SSH session) leaves a stale lock that the next start removes automatically, and its run is recovered the same way. Resume always continues against the original
   run's target and model (from its record), so `--url` then only supplies the API key and may be omitted.

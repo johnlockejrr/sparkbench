@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import http from "node:http";
+import * as ui from "../src/cli/progress.js";
 import { compareQualityRuns, compareQualityOverall } from "../src/shared/qualityBench.js";
 import { parsePromptLogprobs } from "../server/collectors/qualityFidelity.js";
 
@@ -173,11 +174,84 @@ try {
     } catch (e) { failed = true; console.log(`FAIL fetchModelInfo: ${e.message}`); }
     srv.close(); fs.rmSync(dir, { recursive: true, force: true });
   })();
-  step("history lists the archived runs (decode, prefill, quality, speed's two)", () => {
+  step("progress helpers: bar, ETA text, truncation keeps colour, rolling-rate ETA", () => {
+    assert.equal(ui.renderBar(0.5, 10), "█████░░░░░");
+    assert.equal(ui.renderBar(2, 4), "████");
+    assert.equal(ui.renderBar(NaN, 4), "░░░░");
+    assert.equal(ui.formatEta(null), "…");
+    assert.equal(ui.formatEta(750), "<1s");
+    assert.equal(ui.formatEta(12 * 60_000 + 3000), "~12m 03s");
+    assert.equal(ui.formatEta(3_900_000), "~1h 05m");
+    const cut = ui.truncateVisible("\x1b[31mabcdefghij\x1b[0m", 5);
+    assert.equal(ui.stripAnsi(cut), "abcd…");
+    assert.ok(cut.startsWith("\x1b[31m") && cut.endsWith("\x1b[0m"));
+    assert.equal(ui.truncateVisible("short", 10), "short");
+    // 10 items/s for 30 s, then it slows to 2 items/s: the window follows the recent rate, the whole-run average would not.
+    const tr = new ui.RateTracker({ windowMs: 20_000, minSpanMs: 5_000 });
+    for (let t = 0; t <= 30; t++) tr.add(t * 1000, t * 10);
+    assert.ok(Math.abs(tr.rate(30_000) - 10) < 0.01);
+    for (let t = 31; t <= 60; t++) tr.add(t * 1000, 300 + (t - 30) * 2);
+    assert.ok(Math.abs(tr.rate(60_000) - 2) < 0.01, `rate ${tr.rate(60_000)}`);
+    assert.equal(Math.round(tr.etaMs(60_000, 360, 460) / 1000), 50);
+    assert.equal(new ui.RateTracker().rate(0), null);
+    assert.equal(tr.etaMs(60_000, 460, 460), 0);
+  });
+  step("progress board follows categories, survives a resume, and LiveRegion redraws in place", () => {
+    const order = ["qa", "gsm8k", "tokenizer"];
+    const b = new ui.CategoryBoard(order);
+    b.update({ currentCategory: "gsm8k", categoryDone: 10, categoryTotal: 188 }); // resumed: qa already finished
+    assert.equal(b.cats.qa.state, "done");
+    assert.equal(b.cats.gsm8k.state, "running");
+    assert.equal(b.cats.tokenizer.state, "pending");
+    b.update({ currentCategory: "tokenizer", categoryDone: 1, categoryTotal: 44 });
+    assert.equal(b.cats.gsm8k.state, "done");
+    assert.equal(b.cats.gsm8k.done, 188);
+    const lines = ui.renderQualityBoard({ progress: { done: 200, total: 400, categoryStats: { tokenizer: { activeMs: 2000, segStart: null, completionTokens: 4000 } } }, board: b, labels: { qa: "QA", gsm8k: "GSM8K", tokenizer: "Tokenizer" }, tracker: new ui.RateTracker(), now: 0, elapsedMs: 61_000, width: 100 });
+    assert.equal(lines.length, 4);
+    assert.match(ui.stripAnsi(lines[0]), /50%\s+200\/400 · 1m 01s elapsed · ETA …/);
+    assert.match(ui.stripAnsi(lines[3]), /Tokenizer.*1\/44.*2,000 out tok\/s/);
+    assert.ok(lines.every((l) => ui.visibleLength(l) <= 99));
+    const chunks = []; const live = new ui.LiveRegion({ write: (x) => chunks.push(x) });
+    live.draw(["a", "b", "c"]); live.draw(["a", "b"]); live.clear();
+    assert.ok(!chunks[0].includes("A\r")); // first draw does not move the cursor up
+    assert.ok(chunks[1].startsWith("\x1b[3A"), "second draw moves up over the 3 lines it drew");
+    assert.ok(chunks[1].endsWith("\x1b[1A"), "shrinking clears the leftover line and returns");
+    assert.equal(chunks[2], "\x1b[2A\r\x1b[J");
+  });
+  step("quality --add extends the categories, records per-category stats, and bad use is a usage error", () => {
+    const j = run("quality", "--categories", "gsm8k", "--add", "mmlupro", "--concurrency", "16");
+    assert.deepEqual(Object.keys(j.results.categories).sort(), ["gsm8k", "mmlupro"]);
+    assert.equal(j.progress.categoryStats.gsm8k.items, 188);
+    assert.ok(j.progress.categoryStats.mmlupro.activeMs > 0 && j.progress.categoryStats.mmlupro.segStart === null);
+    const base = ["quality", "--url", `http://127.0.0.1:${PORT}`, "--api-key", "k3y", "--state-dir", state];
+    const bad = cli([...base, "--add", "nope"]);
+    assert.equal(bad.status, 2); assert.match(bad.stderr, /--add: unknown categories: nope/);
+    const both = cli([...base, "--resume", "deadbeef", "--add", "math500"]);
+    assert.equal(both.status, 2); assert.match(both.stderr, /cannot be combined with --resume/);
+  });
+  step("run.sh: refuses to start without model, api and key; --quick writes a results folder and summary without leaking the key", () => {
+    const sh = (args, env = {}) => spawnSync("bash", [path.join(ROOT, "run.sh"), ...args], { encoding: "utf8", timeout: 120_000, env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env } });
+    assert.equal(sh([]).status, 2);
+    assert.match(sh(["--model", "m", "--api", "http://x"]).stderr, /API key is required/);
+    assert.match(sh(["--model", "m", "--api", "http://x", "--no-key", "--skip", "nope"]).stderr, /unknown step 'nope'/);
+    assert.equal(sh(["--help"]).status, 0);
+    const dir = tmp("runsh"), stateDir = tmp("runsh-state");
+    const r = sh(["--model", "mock-model", "--api", `http://127.0.0.1:${PORT}`, "--quick", "--skip", "quality", "--no-warmup", "--cooldown", "0", "--out-dir", dir, "--state-dir", stateDir], { SPARKBENCH_API_KEY: "k3y" });
+    assert.equal(r.status, 0, r.stdout.slice(-600) + r.stderr);
+    for (const f of ["meta.json", "models.json", "decode-structured-r1.json", "decode-prose-thinking-r1.json", "prefill.json", "summary.md"]) assert.ok(fs.existsSync(path.join(dir, f)), `${f} missing`);
+    const md = fs.readFileSync(path.join(dir, "summary.md"), "utf8");
+    assert.match(md, /## Decode \(median over repeats\)/);
+    assert.match(md, /\| structured \| ×2 \|/);
+    assert.match(md, /## Prefill/);
+    for (const f of fs.readdirSync(dir)) assert.ok(!fs.readFileSync(path.join(dir, f), "utf8").includes("k3y"), `key leaked into ${f}`);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")).temperature, 0);
+    fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  step("history lists the archived runs (decode, prefill, 2 quality, speed's two)", () => {
     const r = spawnSync(process.execPath, [path.join(ROOT, "bin/sparkbench.js"), "history", "--json", "--state-dir", state], { encoding: "utf8", timeout: 30_000 });
-    assert.equal(JSON.parse(r.stdout).length, 5);
+    assert.equal(JSON.parse(r.stdout).length, 6);
     const index = JSON.parse(fs.readFileSync(path.join(state, "runs-index.json"), "utf8"));
-    assert.equal(index.length, 5);
+    assert.equal(index.length, 6);
     assert.ok(index.every((row) => row.benchId && row.kind && row.config));
   });
 } finally {
